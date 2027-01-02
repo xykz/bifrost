@@ -24,47 +24,31 @@
   RUN apk upgrade --no-cache && \
     apk add --no-cache gcc musl-dev sqlite-dev binutils binutils-gold
 
-  # Set environment for CGO-enabled build (required for go-sqlite3)
-  ENV CGO_ENABLED=1 GOOS=linux
+  # Set environment for CGO-enabled build (required for go-sqlite3).
+  # GOWORK=off so the build resolves the released module versions declared in
+  # transports/go.mod (core v1.21.0, framework v1.18.0, plugins vX.Y.Z) instead
+  # of the sibling source directories. Custom external .so plugins link the
+  # published core module, so the host must be built from the SAME module to
+  # share its package fingerprints (a go.work build would tag core as
+  # "(devel)" and plugin.Open would reject every plugin).
+  ENV CGO_ENABLED=1 GOOS=linux GOWORK=off
 
   # Warm the module cache from the module's own go.mod first (layer-cache friendly).
   COPY transports/go.mod transports/go.sum ./transports/
   RUN cd transports && go mod download
 
-  # Copy the whole repo, not just transports/: the working tree is a multi-module
-  # workspace whose modules (core, framework, plugins/*) are unpublished or newer
-  # than the last release. With GOWORK=off the released versions in
-  # transports/go.mod do not match this source, so build through a go.work.
-  COPY . .
-
-  # Generate the workspace the same way CI does. `use` directives alone make every
-  # module's own `require github.com/maximhq/bifrost/*` resolve to the sibling
-  # directory; `replace` for a module that is also `use`d is rejected by Go
-  # ("replaced at all versions"), so none are emitted here.
-  RUN set -eu; \
-    { \
-      echo "go 1.27.4"; \
-      echo; \
-      for d in core framework cli transports tests/cmd/seed; do \
-        [ -f "$d/go.mod" ] && echo "use ./$d"; \
-      done; \
-      for d in plugins/*/; do \
-        [ -f "$d/go.mod" ] && echo "use ./$d"; \
-      done; \
-    } > go.work; \
-    cat go.work
+  # Only the transports module is needed to build the binary: it consumes the
+  # published core/framework/plugin modules, not the sibling source trees.
+  COPY transports/ ./
 
   # Stage the UI bundle where the binary serves it from.
-  COPY --from=ui-builder /app/out ./transports/bifrost-http/ui
+  COPY --from=ui-builder /app/out ./bifrost-http/ui
 
   # Build the binary with CGO enabled and dynamic linking (required to load
   # .so plugins at runtime; statically linked binaries cannot plugin.Open).
   # 与上游 Dockerfile 的唯一区别：去掉 -extldflags '-static' 与 -tags "sqlite_static"。
-  # 工作区模式下 go build 不允许 -mod=mod，依赖按各模块 go.mod 解析；
-  # 工作区根目录的 go.sum 由 go mod download 预热，无需回写。
   ARG VERSION=unknown
   RUN set -eu; \
-    cd transports && \
     go build \
       -ldflags="-w -s -X main.Version=v${VERSION}" \
       -a -trimpath \
@@ -89,7 +73,7 @@
 
   # Create data directory and set up user
   COPY --from=builder /app/main .
-  COPY --from=builder /app/transports/docker-entrypoint.sh .
+  COPY --from=builder /app/docker-entrypoint.sh .
 
   # Getting arguments
   ARG ARG_APP_PORT=8080
